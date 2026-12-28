@@ -13,14 +13,13 @@
 # limitations under the License.
 """Performance benchmark for Megatron Quick GEGLU.
 
-The preferred baseline is Megatron-LM's official
-``megatron.core.fusions.fused_bias_geglu.quick_geglu`` interface. If
-Megatron-LM is not installed, the benchmark logs a warning and falls back to
-the equivalent PyTorch composition. Timing, warmup and synchronization come
-from ``benchmark/base.py`` (``triton.testing.do_bench`` in kernel mode).
+The baseline is Megatron-LM's official
+``megatron.core.fusions.fused_bias_geglu.quick_geglu`` interface. When
+Megatron-LM is unavailable, the benchmark has no native baseline (``None``)
+instead of falling back to a PyTorch composition. Timing, warmup and
+synchronization come from ``benchmark/base.py`` (``triton.testing.do_bench``
+in kernel mode).
 """
-
-import warnings
 
 import pytest
 import torch
@@ -60,42 +59,13 @@ def _full_compile_budget():
             setattr(config, name, value)
 
 
-def quick_geglu_ref(y, linear_offset=0.0):
-    y_1, y_2 = torch.chunk(y, 2, dim=-1)
-    return y_1 * torch.sigmoid(1.702 * y_1) * (y_2 + linear_offset)
-
-
 def base_op():
     try:
         from megatron.core.fusions.fused_bias_geglu import quick_geglu
-    except ImportError:
-        warnings.warn(
-            "Megatron-LM is unavailable; using the PyTorch Quick GEGLU "
-            "composition as the correctness reference",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return quick_geglu_ref
+    except Exception:
+        return None
 
-    chosen = quick_geglu
-
-    def reference(*args, **kwargs):
-        nonlocal chosen
-        if chosen is quick_geglu_ref:
-            return chosen(*args, **kwargs)
-        try:
-            return chosen(*args, **kwargs)
-        except Exception:
-            warnings.warn(
-                "Megatron quick_geglu failed to compile on this platform; "
-                "falling back to the PyTorch Quick GEGLU composition",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            chosen = quick_geglu_ref
-            return chosen(*args, **kwargs)
-
-    return reference
+    return quick_geglu
 
 
 def _dtypes():
@@ -124,10 +94,14 @@ def quick_geglu_input_fn(shape, dtype, device):
 
 
 def _run():
+    torch_op = base_op()
+    baseline = "megatron-core quick_geglu" if torch_op is not None else "none"
+    print(f"\nBaseline: {baseline}")
+
     bench = QuickGegluBenchmark(
         input_fn=quick_geglu_input_fn,
         op_name="quick_geglu",
-        torch_op=base_op(),
+        torch_op=torch_op,
         dtypes=_dtypes(),
     )
     bench.set_train(flag_train.megatron.quick_geglu)

@@ -12,22 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused bias + GeGLU, including the quick_gelu variant.
+"""Fused bias + GeGLU (forward).
 
 Forward only. One token is one row; the last dimension is the concatenated
-``[gate | linear]`` and the output keeps the gated half. Bias is added inside
-the kernel.
+``[gate | linear]`` and the output keeps the gated half.
 
-The backward is a separate operator with its own implementation file, so this
-module saves nothing for autograd and defines no ``torch.autograd.Function``.
-``fp8_input_store`` and ``cpu_offload_input`` stay in the public signature for
-Megatron-LM compatibility, but they only ever affected the activations saved
-for the backward; passing either one raises ``NotImplementedError``.
+All activation arithmetic runs in the Triton kernel, including the bool and
+integer addition rules of Megatron's expression. The host only decides torch's
+promotion (``torch.promote_types``), validates operands, computes broadcast
+shapes, materializes expanded/contiguous copies and stages CPU tensors through
+the active accelerator; it never evaluates the activation with torch.
+
+The numeric contract is the high-precision one: floating operands are widened
+to FP32 (FP64 for a float64 promotion), the bias add and the activation both
+run there, and the result is rounded once when it is stored. That tracks the
+upcast reference the correctness tests compare against; it is not eager's
+operand-dtype round trip (Megatron computes its forward in, say, BF16
+throughout). Integer and bool operands follow torch's promoted-width wrap and
+OR rules, because those are exact.
+
+Supported real dtypes are the ones Triton can load and store here:
+float16/bfloat16/float32/float64, int8/16/32/64, uint8 and bool. Complex and
+the 16/32/64-bit unsigned types are rejected. CPU inputs are staged through
+the accelerator and copied back; without an accelerator they cannot run
+because there is no CPU Triton backend.
+
+Autograd/backward is out of scope: no state is saved and no
+``torch.autograd.Function`` is defined, so inputs requiring grad do not build
+a graph.
 """
 
 import logging
-import math
-import numbers
+from typing import NamedTuple
 
 import torch
 import triton
@@ -38,93 +54,215 @@ from flag_train.runtime import torch_device_fn
 from flag_train.utils import libentry, tl_extra_shim
 from flag_train.utils import triton_lang_extension as tle
 
+__all__ = ["bias_geglu_impl"]
+
 logger = logging.getLogger(__name__)
 
 _NUM_WARPS = 4
 _BLOCK_SIZE = 1024
 _MIN_BLOCK_SIZE = 16
-_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
-# Provided by the platform layer. ``tl.sigmoid`` is a core Triton builtin;
+# Real dtypes the Triton kernel can load and store on this stack.
+_SUPPORTED_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.bool,
+)
+# ADD_KIND codes for the promoted integer addition; 0 is floating add and 1
+# is the bool OR that torch uses for bool + bool.
+_INT_ADD_KIND = {
+    torch.int8: 2,
+    torch.int16: 3,
+    torch.int32: 4,
+    torch.int64: 5,
+    torch.uint8: 6,
+}
+
 # ``tl_extra_shim.tanh`` maps to libdevice and falls back to an exp-based
 # form on backends without it.
-_sigmoid = tl.sigmoid
 _tanh = tl_extra_shim.tanh
 
-_MODE_GELU = 0
-_MODE_QUICK = 1
 
 _BIAS_NONE = 0
 _BIAS_VECTOR = 1
 _BIAS_FULL = 2
 
-# sqrt(2/pi) and the cubic coefficient of the tanh GELU approximation;
-# 1.702 is the quick_gelu sigmoid scale. All match Megatron-LM exactly.
+# sqrt(2/pi) and the cubic coefficient of the tanh GELU approximation.
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.79788456)
 _GELU_COEFF = tl.constexpr(0.044715)
-_QUICK_GELU_SCALE = tl.constexpr(1.702)
 
 
-def _check_input(tensor, name):
-    if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"{name} needs a tensor, got {type(tensor).__name__}")
-    if tensor.dtype not in _DTYPES:
-        wanted = " / ".join(str(dtype) for dtype in _DTYPES)
-        raise ValueError(f"{name} needs a {wanted} tensor, got {tensor.dtype}")
-    if tensor.device.type == "cpu":
-        raise ValueError(f"{name} needs a device tensor, not one on the CPU")
-    if tensor.device.type != runtime_device.name:
-        raise ValueError(
-            f"{name} needs a {runtime_device.name} tensor, got {tensor.device.type}"
+def _accelerator_device():
+    """The active accelerator used to stage CPU operands."""
+    name = runtime_device.name
+    if name == "cpu":
+        raise RuntimeError(
+            "bias_geglu cannot run CPU inputs without an accelerator: "
+            "no device Triton backend is available"
         )
+    is_available = getattr(torch_device_fn, "is_available", None)
+    if callable(is_available) and not is_available():
+        raise RuntimeError(f"bias_geglu cannot run CPU inputs: {name} is unavailable")
+    return name
 
 
-def _prepare_bias(bias, flat):
-    """Return a kernel bias tensor and a mode.
+def _check_dtype(tensor, name):
+    if tensor.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"bias_geglu {name} has an unsupported dtype {tensor.dtype}")
 
-    Mode vector is one row of ``hidden`` values shared by every token, which
-    is the ``bias`` produced by ``skip_bias_add``. Mode full is a different
-    bias per element and is only used when the tensor really depends on the
-    token index.
+
+def _flatten_input(x):
+    """Megatron's rank check and view, decided with upstream semantics.
+
+    ``torch.ops.aten.view`` is used rather than ``x.view`` because Megatron-LM-FL
+    patches ``torch.Tensor.view`` on NPU to copy a non-contiguous tensor first
+    (``plugin/platform/platform_npu.py``). That patch does not cover every
+    vendor build -- MetaX mcPyTorch rewrites the aten op too and returns a copy
+    instead of raising -- so a real view is confirmed by its shared storage.
+    That keeps the same accept/reject set on every backend.
     """
-    if bias is None:
-        return None, _BIAS_NONE
-    _check_input(bias, "bias_geglu bias")
-    if bias.device != flat.device:
-        raise ValueError(f"bias_geglu bias is on {bias.device}, expected {flat.device}")
-    if bias.dtype != flat.dtype:
-        raise ValueError(
-            "bias_geglu bias must have the input dtype, got "
-            f"{bias.dtype} for {flat.dtype}"
-        )
-
-    n_rows, hidden = flat.shape
-    flat_shape = (n_rows, hidden)
+    ori_shape = x.shape
+    assert len(ori_shape) in [2, 3]
     try:
-        expanded = torch.broadcast_to(bias, flat_shape)
-    except RuntimeError:
+        flat = torch.ops.aten.view(x, (-1, ori_shape[-1]))
+    except RuntimeError as exc:
         raise ValueError(
-            "bias_geglu bias must broadcast with the flattened input "
-            f"{flat_shape}, got {tuple(bias.shape)}"
+            "bias_geglu input must be view-compatible with "
+            f"[tokens, {ori_shape[-1]}], which Megatron's view rejects for this "
+            f"layout: {exc}"
         ) from None
-    if n_rows == 0 or hidden == 0:
-        return bias, _BIAS_VECTOR
-    if expanded.stride(0) == 0:
-        # Same values on every token. Copy one row, not the whole broadcast.
-        return expanded[0].contiguous(), _BIAS_VECTOR
-    return expanded.contiguous(), _BIAS_FULL
+    # A genuine view shares the input's storage; a replaced one has a freshly
+    # allocated buffer, which the storage pointer reveals.
+    if x.numel() != 0 and flat.data_ptr() != x.data_ptr():
+        raise ValueError(
+            "bias_geglu input must be view-compatible with "
+            f"[tokens, {ori_shape[-1]}], which Megatron's view rejects for this "
+            "layout: the backend replaced view with a copy"
+        )
+    return flat, ori_shape
+
+
+def _is_row_vector_bias(bias, y_shape):
+    """Whether the broadcast bias is one ``[hidden]`` vector shared by all rows."""
+    hidden = y_shape[-1]
+    if bias.numel() == 1:
+        return True
+    if bias.numel() != hidden or bias.shape[-1] != hidden:
+        return False
+    return all(dim == 1 for dim in bias.shape[:-1])
 
 
 @triton.jit
-def _activate(gate, linear, linear_offset, MODE: tl.constexpr):
-    """Forward value of one gate/linear pair, in fp32."""
-    if MODE == 0:
-        # tanh approximation of GELU:
-        # 0.5 * x * (1 + tanh(sqrt(2/pi) * x * (1 + 0.044715 * x^2)))
-        t = _tanh(_GELU_SQRT_2_OVER_PI * gate * (1.0 + _GELU_COEFF * gate * gate))
-        return 0.5 * gate * (1.0 + t) * linear
-    # quick_gelu: x * sigmoid(1.702 * x); the linear half takes linear_offset.
-    return gate * _sigmoid(_QUICK_GELU_SCALE * gate) * (linear + linear_offset)
+def _activate(gate, linear):
+    """Forward value of one gate/linear pair, in fp32 or fp64."""
+    # tanh approximation of GELU:
+    # 0.5 * x * (1 + tanh(sqrt(2/pi) * x * (1 + 0.044715 * x^2)))
+    t = _tanh(_GELU_SQRT_2_OVER_PI * gate * (1.0 + _GELU_COEFF * gate * gate))
+    return 0.5 * gate * (1.0 + t) * linear
+
+
+@triton.jit
+def _wrapping_add(x, b, WIDTH: tl.constexpr, COMPUTE_DTYPE: tl.constexpr):
+    """torch's integer add: wraps in ``WIDTH``, then widens for the activation.
+
+    Triton promotes a sub-word add to int32, and Ascend executes it there, so
+    the sum is narrowed back to ``WIDTH`` explicitly to restore torch's wrap.
+    The int32 hop after the narrowing cast avoids Ascend's direct narrow-int to
+    float conversion, which sign-extends a uint8 arithmetic result; on vendors
+    that already wrap at ``WIDTH`` both casts are identities.
+    """
+    return (x.to(tl.int32) + b.to(tl.int32)).to(WIDTH).to(tl.int32).to(COMPUTE_DTYPE)
+
+
+@triton.jit
+def _bias_geglu_add(
+    xg,
+    xl,
+    bg,
+    bl,
+    ADD_KIND: tl.constexpr,
+    COMPUTE_DTYPE: tl.constexpr,
+):
+    """Bias add for one gate/linear tile pair; returns ``(gate, linear)``.
+
+    ``ADD_KIND`` follows Megatron's expression: 0 adds in the compute dtype,
+    1 is bool OR, and 2..6 add in int8/int16/int32/int64/uint8 respectively,
+    casting the sum back so the promoted integer width wraps.
+    """
+    if ADD_KIND == 0:
+        gate = xg.to(COMPUTE_DTYPE) + bg.to(COMPUTE_DTYPE)
+        linear = xl.to(COMPUTE_DTYPE) + bl.to(COMPUTE_DTYPE)
+    elif ADD_KIND == 1:
+        gate = (xg.to(tl.int8) | bg.to(tl.int8)).to(COMPUTE_DTYPE)
+        linear = (xl.to(tl.int8) | bl.to(tl.int8)).to(COMPUTE_DTYPE)
+    elif ADD_KIND == 2:
+        gate = _wrapping_add(xg, bg, tl.int8, COMPUTE_DTYPE)
+        linear = _wrapping_add(xl, bl, tl.int8, COMPUTE_DTYPE)
+    elif ADD_KIND == 3:
+        gate = _wrapping_add(xg, bg, tl.int16, COMPUTE_DTYPE)
+        linear = _wrapping_add(xl, bl, tl.int16, COMPUTE_DTYPE)
+    elif ADD_KIND == 4:
+        gate = _wrapping_add(xg, bg, tl.int32, COMPUTE_DTYPE)
+        linear = _wrapping_add(xl, bl, tl.int32, COMPUTE_DTYPE)
+    elif ADD_KIND == 5:
+        # int64 keeps its own width: int32 would truncate the sum.
+        gate = (xg.to(tl.int64) + bg.to(tl.int64)).to(COMPUTE_DTYPE)
+        linear = (xl.to(tl.int64) + bl.to(tl.int64)).to(COMPUTE_DTYPE)
+    else:
+        gate = _wrapping_add(xg, bg, tl.uint8, COMPUTE_DTYPE)
+        linear = _wrapping_add(xl, bl, tl.uint8, COMPUTE_DTYPE)
+    return gate, linear
+
+
+@triton.jit
+def _bias_geglu_row(
+    x_ptr,
+    bias_ptr,
+    y_ptr,
+    row,
+    n_cols,
+    BIAS_MODE: tl.constexpr,
+    ADD_KIND: tl.constexpr,
+    IS_FP64: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Bias add followed by GEGLU for one ``[2 * n_cols]`` row.
+
+    Floating operands add in the compute dtype (FP32, FP64 for float64) and
+    round once when the result is stored; ``_bias_geglu_add`` owns the
+    promoted-width integer and bool rules.
+    """
+    COMPUTE_DTYPE: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+    hidden = n_cols * 2
+    x_row = x_ptr + row * hidden
+    y_row = y_ptr + row * n_cols
+    bias_row = bias_ptr + row * hidden
+
+    for start in tl.range(0, n_cols, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        mask = cols < n_cols
+        xg = tl.load(x_row + cols, mask=mask, other=0)
+        xl = tl.load(x_row + n_cols + cols, mask=mask, other=0)
+        if BIAS_MODE == 0:
+            gate = xg.to(COMPUTE_DTYPE)
+            linear = xl.to(COMPUTE_DTYPE)
+        else:
+            if BIAS_MODE == 1:
+                bg = tl.load(bias_ptr + cols, mask=mask, other=0)
+                bl = tl.load(bias_ptr + n_cols + cols, mask=mask, other=0)
+            else:
+                bg = tl.load(bias_row + cols, mask=mask, other=0)
+                bl = tl.load(bias_row + n_cols + cols, mask=mask, other=0)
+            gate, linear = _bias_geglu_add(xg, xl, bg, bl, ADD_KIND, COMPUTE_DTYPE)
+        out = _activate(gate, linear)
+        tl.store(y_row + cols, out.to(y_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -134,34 +272,23 @@ def _bias_geglu_forward_kernel(
     bias_ptr,
     y_ptr,
     n_cols,
-    linear_offset,
     BIAS_MODE: tl.constexpr,
-    MODE: tl.constexpr,
+    ADD_KIND: tl.constexpr,
+    IS_FP64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tle.program_id(0)
-    hidden = n_cols * 2
-    x_row = x_ptr + row * hidden
-    y_row = y_ptr + row * n_cols
-    bias_row = bias_ptr + row * hidden
-
-    for start in tl.range(0, n_cols, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        mask = cols < n_cols
-        gate = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-        linear = tl.load(x_row + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
-        if BIAS_MODE == 1:
-            gate += tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            linear += tl.load(bias_ptr + n_cols + cols, mask=mask, other=0.0).to(
-                tl.float32
-            )
-        elif BIAS_MODE == 2:
-            gate += tl.load(bias_row + cols, mask=mask, other=0.0).to(tl.float32)
-            linear += tl.load(bias_row + n_cols + cols, mask=mask, other=0.0).to(
-                tl.float32
-            )
-        out = _activate(gate, linear, linear_offset, MODE)
-        tl.store(y_row + cols, out.to(y_ptr.dtype.element_ty), mask=mask)
+    """Portable launch: one program per row."""
+    _bias_geglu_row(
+        x_ptr,
+        bias_ptr,
+        y_ptr,
+        tle.program_id(0),
+        n_cols,
+        BIAS_MODE,
+        ADD_KIND,
+        IS_FP64,
+        BLOCK,
+    )
 
 
 def _launch_config(n_cols):
@@ -174,109 +301,178 @@ def _launch_config(n_cols):
     return block, _NUM_WARPS
 
 
-def _flatten_input(x):
-    _check_input(x, "bias_geglu")
-    if x.ndim not in (2, 3):
-        raise ValueError(
-            f"bias_geglu input must have rank 2 or 3, got rank {x.ndim} "
-            f"shape {tuple(x.shape)}"
-        )
-    hidden = x.shape[-1]
+class _Prepared(NamedTuple):
+    """Operands and launch parameters after validation, staging and copies."""
+
+    x_flat: torch.Tensor
+    bias_arg: torch.Tensor
+    out: torch.Tensor
+    out_flat: torch.Tensor
+    rows: int
+    half: int
+    bias_mode: int
+    add_kind: int
+    is_fp64: bool
+    staged: bool
+    device: torch.device
+    ori_shape: torch.Size
+
+
+def _prepare(x, bias):
+    """Validate/normalize operands and return what a launch needs.
+
+    The host work is shared by the portable implementation and the Ascend
+    override; only the launch geometry and kernel differ.
+    """
+    if not isinstance(x, torch.Tensor):
+        raise TypeError(f"bias_geglu expects a tensor, got {type(x).__name__}")
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        raise TypeError("bias_geglu bias must be a Tensor or None")
+
+    flat, ori_shape = _flatten_input(x)
+    _check_dtype(flat, "input")
+    if bias is not None:
+        _check_dtype(bias, "bias")
+
+    hidden = flat.shape[-1]
     if hidden % 2 != 0:
-        raise ValueError(
-            f"bias_geglu input's last dimension must be even, got {hidden}"
-        )
-    flat = x.contiguous().view(-1, hidden)
-    out_shape = (*x.shape[:-1], hidden // 2)
-    return flat, out_shape
+        raise RuntimeError("bias_geglu input's last dimension must be even")
+
+    staged = flat.device.type == "cpu"
+    if staged:
+        # Upstream rejects a CPU input paired with an accelerator bias.
+        if bias is not None and bias.device.type != "cpu":
+            raise RuntimeError("bias_geglu bias and input must share a device")
+        compute_device = _accelerator_device()
+        flat = flat.to(compute_device)
+        if bias is not None:
+            bias = bias.to(compute_device)
+    else:
+        if flat.device.type != runtime_device.name:
+            raise ValueError(
+                f"bias_geglu supports CPU or {runtime_device.name} tensors, "
+                f"got {flat.device.type}"
+            )
+        if bias is not None:
+            if bias.device != flat.device:
+                # torch treats a CPU 0-dimensional tensor as a scalar.
+                if bias.device.type == "cpu" and bias.dim() == 0:
+                    bias = bias.to(flat.device)
+                else:
+                    raise RuntimeError("bias_geglu bias and input must share a device")
+
+    if bias is None:
+        y_dtype = flat.dtype
+        add_kind = 0
+    else:
+        y_dtype = torch.promote_types(flat.dtype, bias.dtype)
+        if y_dtype.is_floating_point:
+            add_kind = 0
+        elif y_dtype is torch.bool:
+            add_kind = 1
+        else:
+            add_kind = _INT_ADD_KIND.get(y_dtype)
+            if add_kind is None:
+                raise ValueError(
+                    f"bias_geglu does not support promoted dtype {y_dtype}"
+                )
+    out_dtype = y_dtype if y_dtype.is_floating_point else torch.get_default_dtype()
+    if out_dtype is torch.float64 and not runtime_device.support_fp64:
+        raise ValueError("bias_geglu needs a device with FP64 support for float64")
+
+    y_shape = (
+        flat.shape if bias is None else torch.broadcast_shapes(flat.shape, bias.shape)
+    )
+    hidden = y_shape[-1]
+    half = hidden // 2
+    rows = 1
+    for dim in y_shape[:-1]:
+        rows *= dim
+    out = torch.empty(y_shape[:-1] + (half,), dtype=out_dtype, device=flat.device)
+    is_fp64 = out_dtype is torch.float64
+
+    if y_shape == flat.shape:
+        x_flat = flat.contiguous().view(rows, hidden)
+    else:
+        x_flat = torch.broadcast_to(flat, y_shape).contiguous().view(rows, hidden)
+
+    if bias is None:
+        bias_mode = _BIAS_NONE
+        bias_arg = x_flat  # never dereferenced under BIAS_MODE == 0
+    elif _is_row_vector_bias(bias, y_shape):
+        bias_arg = torch.broadcast_to(bias.reshape(-1), (hidden,)).contiguous()
+        bias_mode = _BIAS_VECTOR
+    else:
+        bias_arg = torch.broadcast_to(bias, y_shape).contiguous().view(rows, hidden)
+        bias_mode = _BIAS_FULL
+
+    return _Prepared(
+        x_flat,
+        bias_arg,
+        out,
+        out.view(rows, half),
+        rows,
+        half,
+        bias_mode,
+        add_kind,
+        is_fp64,
+        staged,
+        flat.device,
+        ori_shape,
+    )
 
 
-def _forward(flat, bias, mode, linear_offset):
-    """Run the kernel over a flattened ``[rows, hidden]`` view."""
-    n_rows, hidden = flat.shape
-    n_cols = hidden // 2
-    bias_tensor, bias_mode = _prepare_bias(bias, flat)
-    if n_rows == 0 or n_cols == 0:
-        return flat.new_empty((n_rows, n_cols))
-
-    block, num_warps = _launch_config(n_cols)
-    y = flat.new_empty((n_rows, n_cols))
-    with torch_device_fn.device(flat.device):
-        _bias_geglu_forward_kernel[(n_rows,)](
-            flat,
-            # The constexpr mode stops the kernel from reading this pointer,
-            # but Triton still type-checks the argument, so reuse ``flat``.
-            flat if bias_tensor is None else bias_tensor,
-            y,
-            n_cols,
-            linear_offset,
-            BIAS_MODE=bias_mode,
-            MODE=mode,
+def _launch(prep):
+    """Launch the portable one-program-per-row kernel."""
+    if prep.rows == 0 or prep.half == 0:
+        return
+    block, num_warps = _launch_config(prep.half)
+    with torch_device_fn.device(prep.device):
+        _bias_geglu_forward_kernel[(prep.rows,)](
+            prep.x_flat,
+            prep.bias_arg,
+            prep.out_flat,
+            prep.half,
+            BIAS_MODE=prep.bias_mode,
+            ADD_KIND=prep.add_kind,
+            IS_FP64=prep.is_fp64,
             BLOCK=block,
             num_warps=num_warps,
         )
-    return y
 
 
-def bias_geglu_impl(
-    input,
-    bias,
-    fp8_input_store=False,
-    cpu_offload_input=False,
-    activation="gelu",
-    linear_offset=0.0,
-):
-    """Bias plus GeGLU, with the quick_gelu variant.
+def _finish(prep):
+    """The operator's return value: a staged result comes back on the CPU."""
+    out = prep.out
+    result = (
+        out
+        if len(prep.ori_shape) == 2
+        else out.view(prep.ori_shape[0], prep.ori_shape[1], -1)
+    )
+    return result.cpu() if prep.staged else result
 
-    Forward only: the backward is a separate operator.
 
-    Args:
-        input (Tensor): rank-2 or rank-3 fp16, bf16 or fp32 tensor on the
-            active device. The last dimension is ``[gate | linear]`` and must
-            be even. A non-contiguous input is copied.
-        bias (Tensor or None): added to ``input`` before the activation.
-            ``None`` skips the add. A bias of shape ``[hidden]`` is the
-            ``skip_bias_add`` case. It must have the same dtype as ``input``.
-        fp8_input_store (bool): accepted for Megatron-LM signature
-            compatibility only. It affected the saved activations, so passing
-            ``True`` raises ``NotImplementedError``.
-        cpu_offload_input (bool): same as ``fp8_input_store``.
-        activation (str): ``"gelu"`` for the tanh-approximated GELU,
-            ``"quick_gelu"`` for ``x * sigmoid(1.702 * x)``.
-        linear_offset (float): offset added to the linear half before
-            gating. Only valid with ``activation="quick_gelu"``.
+def bias_geglu_impl(input, bias):
+    """Apply Megatron-compatible bias + GEGLU forward.
 
-    Returns:
-        Tensor: same rank and dtype as ``input``, with the last dimension halved.
+    The forward contract follows Megatron's expression for real dtypes: rank
+    2 or 3, last dimension split into gate/linear, optional bias with torch
+    broadcasting and dtype promotion, and the promoted output dtype (floating
+    dtype, or the default floating dtype for a promoted integer/bool). The
+    Triton kernel performs the bias addition and activation. Complex and
+    16/32/64-bit unsigned operands are rejected.
+
+    Floating operands are evaluated in FP32 (FP64 for a float64 promotion) and
+    rounded once when the result is stored; integer and bool operands follow
+    torch's promoted-width wrap and OR rules.
+
+    CPU operands are staged through the active accelerator and the result is
+    copied back; this needs a usable accelerator. Non-contiguous input layouts
+    that Megatron's ``view`` accepts and broadcast-expanded biases are
+    materialized as contiguous copies before the kernel. This is forward only:
+    inputs requiring grad do not build an autograd graph.
     """
     logger.debug("TRAIN BIAS_GEGLU_IMPL")
-    if bias is not None and not isinstance(bias, torch.Tensor):
-        raise TypeError(
-            f"bias_geglu bias needs a tensor or None, got {type(bias).__name__}"
-        )
-    if fp8_input_store or cpu_offload_input:
-        raise NotImplementedError(
-            "bias_geglu_impl is forward-only; fp8_input_store and "
-            "cpu_offload_input only affected the activations saved for the "
-            "backward"
-        )
-    if activation == "gelu":
-        if linear_offset != 0.0:
-            raise ValueError("linear_offset is only used by quick_gelu")
-        mode = _MODE_GELU
-    elif activation == "quick_gelu":
-        mode = _MODE_QUICK
-    else:
-        raise ValueError(
-            f"activation must be 'gelu' or 'quick_gelu', got {activation!r}"
-        )
-    if isinstance(linear_offset, bool) or not isinstance(linear_offset, numbers.Real):
-        raise TypeError(
-            f"linear_offset needs a finite float, got {type(linear_offset).__name__}"
-        )
-    linear_offset = float(linear_offset)
-    if not math.isfinite(linear_offset):
-        raise ValueError(f"linear_offset must be finite, got {linear_offset}")
-
-    flat, out_shape = _flatten_input(input)
-    return _forward(flat, bias, mode, linear_offset).view(out_shape)
+    prep = _prepare(input, bias)
+    _launch(prep)
+    return _finish(prep)

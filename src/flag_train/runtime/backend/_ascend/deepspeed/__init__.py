@@ -11,28 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Ascend ``deepspeed`` operators.
-
-A specialised operator goes in the same-named module here as the generic one it
-replaces -- ``deepspeed/blocked_flash.py`` beside
-``flag_train/deepspeed/blocked_flash.py`` -- and is listed in ``__all__`` below,
-which is what ``SpecOpRegistrar`` registers.
-"""
-
-from .blocked_flash import blocked_flash
-from .cuda_wf6af16_linear import cuda_wf6af16_linear
-from .evoformer_attn import evoformer_attn
-from .fp8_gemm_triton import fp8_gemm_triton
-from .mixed_moe_gemm import mixed_moe_gemm
-from .packbits import packbits
-from .unpackbits import unpackbits
-
-__all__ = [
-    "blocked_flash",
-    "cuda_wf6af16_linear",
-    "evoformer_attn",
-    "fp8_gemm_triton",
-    "mixed_moe_gemm",
-    "packbits",
-    "unpackbits",
-]
+"""Ascend ``deepspeed`` operators."""

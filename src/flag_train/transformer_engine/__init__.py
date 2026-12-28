@@ -1,6 +1,5 @@
-"""Namespace reserved for Transformer Engine implementations; currently empty."""
+"""Transformer Engine operators."""
 
-__all__ = []
+from flag_train.runtime.backend import export_operator_functions as _export_operators
 
-# The vendor-operator registration for these names runs in flag_train/__init__.py
-# once this package and its siblings are fully imported -- see the comment there.
+__all__ = _export_operators(globals())

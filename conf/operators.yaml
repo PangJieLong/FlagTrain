@@ -14,9 +14,10 @@
 
 ops:
 - id: bias_geglu_impl
-  description: 'Bias plus GeGLU fusion: bias add, gate/linear split, and GELU or
-    QuickGELU gating in one kernel. Forward only; the activation variant is selected
-    by arguments.'
+  description: 'Bias plus GeGLU forward: bias add, gate/linear split, and GELU
+    gating, following Megatron''s broadcasting and dtype-promotion rules; the
+    activation is computed by a Triton kernel, with CPU operands staged through
+    the accelerator. Forward only.'
   for:
   - bias_geglu_impl
   labels:
@@ -27,6 +28,23 @@ ops:
   kind:
   - Activation
   source: megatron.core.fusions.fused_bias_geglu
+  stages:
+  - beta: '0.0.0'
+- id: bias_gelu_impl
+  description: 'Fused bias addition and tanh-approximate GELU. Forward only; follows
+    Megatron dtype promotion including Python scalar operands, integer/bool sums
+    return FP32, CPU inputs are staged through the accelerator, and complex inputs
+    are not supported.'
+  for:
+  - bias_gelu_impl
+  labels:
+  - megatron
+  - activation
+  from:
+  - megatron
+  kind:
+  - Activation
+  source: megatron.core.fusions.fused_bias_gelu
   stages:
   - beta: '0.0.0'
 - id: bias_swiglu_impl
@@ -73,6 +91,34 @@ ops:
   source: deepspeed.ops.op_builder.InferenceCoreBuilder
   stages:
   - beta: '0.0.0'
+- id: dsa_indexer_loss_auto_scaler
+  description: Passes through the output and attaches the DSA indexer loss to autograd.
+  for:
+  - DSAIndexerLossAutoScaler
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.transformer.experimental_attention_variant.dsa
+  stages:
+  - stable: '0.0.0'
+- id: dsa_indexer_loss_auto_scaler_backward
+  description: Passes through the output gradient and scales the DSA indexer loss gradient.
+  for:
+  - DSAIndexerLossAutoScaler
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.transformer.experimental_attention_variant.dsa
+  stages:
+  - stable: '0.0.0'
 - id: evoformer_attn
   description: Evoformer attention forward kernel (the backward pass is not ported).
   for:
@@ -117,6 +163,34 @@ ops:
   source: deepspeed.ops.fp_quantizer.fp8_gemm_triton
   stages:
   - beta: '0.0.0'
+- id: fused_dsa_indexer_loss
+  description: Computes the DSA indexer loss and its gradients.
+  for:
+  - FusedDSAIndexerLoss
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.transformer.experimental_attention_variant.dsa
+  stages:
+  - stable: '0.0.0'
+- id: fused_dsa_indexer_loss_backward
+  description: Differentiate the indexer loss with respect to queries, head weights and keys.
+  for:
+  - FusedDSAIndexerLoss
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.transformer.experimental_attention_variant.dsa
+  stages:
+  - stable: '0.0.0'
 - id: fused_gated_norm
   description: 'Fused RMSNorm over the trailing dim plus SiLU gating, with an optional
     zero-centered weight offset. Forward only; the normalised activation is materialised
@@ -209,6 +283,34 @@ ops:
   source: megatron.core.fusions.fused_indices_converter
   stages:
   - beta: '0.0.0'
+- id: fused_mla_rope_inplace
+  description: Applies rotary position embeddings in place to MLA query or key tensors.
+  for:
+  - fused_mla_rope_inplace
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.fusions.fused_mla_yarn_rope_apply
+  stages:
+  - stable: '0.0.0'
+- id: fused_mla_rope_inplace_backward
+  description: Computes input gradients for in-place MLA rotary position embeddings.
+  for:
+  - fused_mla_rope_inplace
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.fusions.fused_mla_yarn_rope_apply
+  stages:
+  - stable: '0.0.0'
 - id: fused_pad_routing_map
   description: Pads a token-to-expert routing map to a multiple of pad_multiple.
   for:
@@ -269,7 +371,8 @@ ops:
   stages:
   - beta: '0.0.0'
 - id: fused_proj_rms_forward
-  description: Fused projection (x @ weight^T) and RMS scale 1 / (||x|| / sqrt(K) + eps).
+  description: 'Fused projection (x @ weight^T) and RMS scale: 1 / (||x|| / sqrt(K) + eps), or
+    rsqrt(mean(x^2) + eps) with eps_inside_sqrt=True.'
   for:
   - fused_proj_rms_forward
   labels:
@@ -283,8 +386,121 @@ ops:
   source: megatron.core.transformer.hyper_connection
   stages:
   - beta: '0.0.0'
+- id: fused_sinkhorn
+  description: Projects logits onto an approximately doubly stochastic matrix.
+  for:
+  - fused_sinkhorn
+  labels:
+  - megatron
+  - normalization
+  from:
+  - megatron
+  kind:
+  - Normalization
+  source: megatron.core.transformer.hyper_connection
+  stages:
+  - stable: '0.0.0'
+- id: fused_sinkhorn_backward
+  description: Computes the input gradient of the Sinkhorn projection.
+  for:
+  - fused_sinkhorn
+  labels:
+  - megatron
+  - normalization
+  from:
+  - megatron
+  kind:
+  - Normalization
+  source: megatron.core.transformer.hyper_connection
+  stages:
+  - stable: '0.0.0'
+- id: fused_topk_with_score_function
+  description: Selects top-k experts and computes their routing scores.
+  for:
+  - fused_topk_with_score_function
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.router
+  stages:
+  - stable: '0.0.0'
+- id: fused_topk_with_score_function_backward
+  description: Compute router logit gradients for the selected experts.
+  for:
+  - fused_topk_with_score_function
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.router
+  stages:
+  - stable: '0.0.0'
+- id: grouped_linear
+  description: Applies separate linear projections to groups of input rows.
+  for:
+  - GroupedLinear
+  labels:
+  - megatron
+  - linear
+  from:
+  - transformer_engine
+  kind:
+  - Linear
+  source: transformer_engine.pytorch.module.grouped_linear
+  stages:
+  - stable: '0.0.0'
+- id: grouped_linear_backward
+  description: Compute input, weight and optional bias gradients for grouped projections.
+  for:
+  - GroupedLinear
+  labels:
+  - megatron
+  - linear
+  from:
+  - transformer_engine
+  kind:
+  - Linear
+  source: transformer_engine.pytorch.module.grouped_linear
+  stages:
+  - stable: '0.0.0'
+- id: l2_normalization
+  description: Last-dimension L2 normalization with first-order input gradients.
+  for:
+  - L2Normalization
+  labels:
+  - transformer_engine
+  - normalization
+  from:
+  - transformer_engine
+  kind:
+  - Normalization
+  source: transformer_engine.pytorch.ops.basic.l2normalization
+  stages:
+  - stable: '0.0.0'
+- id: l2_normalization_backward
+  description: Input gradient for L2 normalization using the saved inverse norm.
+  for:
+  - l2normalization_backward_fused
+  labels:
+  - transformer_engine
+  - normalization
+  from:
+  - transformer_engine
+  kind:
+  - Normalization
+  source: transformer_engine.pytorch.jit
+  stages:
+  - stable: '0.0.0'
 - id: lamb
-  description: Fused LAMB optimizer update.
+  description: 'Fused LAMB optimizer update. Supports fp32 or fp64 master weights
+    and moments; fp16 gradients against fp32 master weights are also supported.'
   for:
   - fused_lamb
   labels:
@@ -339,6 +555,175 @@ ops:
   - MoE
   stages:
   - beta: '0.0.0'
+- id: moe_aux_loss_auto_scaler
+  description: Passes through the output and attaches the MoE auxiliary loss to autograd.
+  for:
+  - MoEAuxLossAutoScaler
+  labels:
+  - megatron
+  - moe
+  from:
+  - megatron
+  kind:
+  - MoE
+  source: megatron.core.transformer.moe.moe_utils
+  stages:
+  - stable: '0.0.0'
+- id: moe_aux_loss_auto_scaler_backward
+  description: Passes through the output gradient and scales the MoE auxiliary loss gradient.
+  for:
+  - MoEAuxLossAutoScaler
+  labels:
+  - megatron
+  - moe
+  from:
+  - megatron
+  kind:
+  - MoE
+  source: megatron.core.transformer.moe.moe_utils
+  stages:
+  - stable: '0.0.0'
+- id: moe_chunk_sort
+  description: Reorders contiguous MoE token chunks by index.
+  for:
+  - moe_chunk_sort_forward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_chunk_sort_backward
+  description: Undo chunk sorting for activation and optional probability gradients.
+  for:
+  - moe_chunk_sort_backward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_gemm
+  description: Grouped GEMM for MoE experts with 16-bit weights.
+  for:
+  - moe_gemm
+  labels:
+  - deepspeed
+  - moe
+  - gemm
+  from:
+  - deepspeed
+  kind:
+  - MoE
+  stages:
+  - beta: '0.0.0'
+- id: moe_permute_mask_map
+  description: Groups tokens by expert using a routing mask and returns their row mapping.
+  for:
+  - moe_permute_mask_map_forward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_permute_mask_map_backward
+  description: Gather activation and probability gradients using the saved mask map.
+  for:
+  - moe_permute_mask_map_backward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_unpermute_mask_map
+  description: Restores token order from the expert row mapping with optional routing weights.
+  for:
+  - moe_unpermute_mask_map_forward
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: moe_unpermute_mask_map_backward
+  description: Scatter token gradients and differentiate optional merging weights.
+  for:
+  - moe_unpermute_mask_map_backward_with_probs
+  - moe_unpermute_mask_map_backward_no_probs
+  labels:
+  - megatron
+  - moe
+  from:
+  - transformer_engine
+  kind:
+  - MoE
+  source: transformer_engine.pytorch.permutation
+  stages:
+  - stable: '0.0.0'
+- id: mtp_loss_auto_scaler
+  description: Passes through the output and attaches the MTP loss to autograd.
+  for:
+  - MTPLossAutoScaler
+  labels:
+  - megatron
+  - tensor
+  from:
+  - megatron
+  kind:
+  - Tensor
+  source: megatron.core.transformer.multi_token_prediction
+  stages:
+  - stable: '0.0.0'
+- id: mtp_loss_auto_scaler_backward
+  description: Passes through the output gradient and scales the MTP loss gradient.
+  for:
+  - MTPLossAutoScaler
+  labels:
+  - megatron
+  - tensor
+  from:
+  - megatron
+  kind:
+  - Tensor
+  source: megatron.core.transformer.multi_token_prediction
+  stages:
+  - stable: '0.0.0'
+- id: multi_modal_rotary_embedding
+  description: Generates non-interleaved multimodal rotary frequencies with optional sequence interpolation.
+  for:
+  - MultimodalRotaryEmbedding
+  labels:
+  - megatron
+  - attention
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.models.common.embeddings.rotary_pos_embedding
+  stages:
+  - stable: '0.0.0'
 - id: multi_tensor_adam
   description: Fused Adam/AdamW optimizer update over multiple parameter tensors.
   for:
@@ -408,6 +793,34 @@ ops:
   source: megatron.core.activations
   stages:
   - beta: '0.0.0'
+- id: router_gating_linear_function
+  description: Project Megatron router logits with optional bias and first-order gradients.
+  for:
+  - RouterGatingLinearFunction
+  labels:
+  - megatron
+  - moe
+  from:
+  - megatron
+  kind:
+  - MoE
+  source: megatron.core.transformer.moe.moe_utils.RouterGatingLinearFunction
+  stages:
+  - stable: '0.0.0'
+- id: router_gating_linear_function_backward
+  description: Computes gradients of the Megatron router projection for inputs, weights, and optional bias.
+  for:
+  - RouterGatingLinearFunction
+  labels:
+  - megatron
+  - moe
+  from:
+  - megatron
+  kind:
+  - MoE
+  source: megatron.core.transformer.moe.moe_utils.RouterGatingLinearFunction
+  stages:
+  - stable: '0.0.0'
 - id: scaled_masked_softmax_cuda_backward
   description: 'Gradient of the scaled masked softmax with respect to the scores:
     scale * y * (dy - sum(dy * y)) over the key axis.'
@@ -440,6 +853,21 @@ ops:
   source: megatron.core.fusions.fused_softmax
   stages:
   - beta: '0.0.0'
+- id: scaled_upper_triang_masked_softmax_backward
+  description: Gradient of the scaled upper-triangular masked softmax; masked positions are zero.
+  for:
+  - ScaledUpperTriangMaskedSoftmax
+  labels:
+  - megatron
+  - attention
+  - softmax
+  from:
+  - megatron
+  kind:
+  - Attention
+  source: megatron.core.fusions.fused_softmax
+  stages:
+  - beta: '0.0.0'
 - id: scaled_upper_triang_masked_softmax_forward
   description: Scaled softmax with Megatron's upper-triangular causal mask; masked entries are zero.
   for:
@@ -456,7 +884,9 @@ ops:
   stages:
   - beta: '0.0.0'
 - id: tanh_soft_clamp
-  description: 'Tanh Soft Clamp activation: scale * tanh(x / scale), computed in fp32.'
+  description: 'Tanh Soft Clamp activation: scale * tanh(x / scale), computed in fp32.
+    Supports real floating, integer, 8-bit unsigned and bool tensors on
+    accelerator or CPU.'
   for:
   - tanh_soft_clamp
   labels:
@@ -483,8 +913,9 @@ ops:
   stages:
   - beta: '0.0.0'
 - id: weighted_squared_relu_impl
-  description: Squared-ReLU activation with optional per-token weights and an optional
-    tanh soft clamp. Forward only.
+  description: Squared-ReLU activation with optional broadcastable real-valued weights
+    and an optional real tanh soft clamp. Forward only; complex weights and clamp
+    scales are rejected.
   for:
   - weighted_squared_relu_impl
   labels:
@@ -497,3 +928,31 @@ ops:
   source: megatron.core.fusions.fused_weighted_squared_relu
   stages:
   - beta: '0.0.0'
+- id: weighted_swiglu_funciton
+  description: Weighted SwiGLU activation with per-token weights and first-order gradients.
+  for:
+  - WeightedSwiGLUFunction
+  labels:
+  - megatron
+  - activation
+  from:
+  - megatron
+  kind:
+  - Activation
+  source: megatron.core.fusions.fused_bias_swiglu
+  stages:
+  - stable: '0.0.0'
+- id: weighted_swiglu_funciton_backward
+  description: Computes gradients of weighted SwiGLU for activations and per-token weights.
+  for:
+  - weighted_swiglu_back
+  labels:
+  - megatron
+  - activation
+  from:
+  - megatron
+  kind:
+  - Activation
+  source: megatron.core.fusions.fused_bias_swiglu
+  stages:
+  - stable: '0.0.0'

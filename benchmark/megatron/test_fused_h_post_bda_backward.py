@@ -11,9 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Benchmark fused_h_post_bda_backward against Megatron's Triton kernel."""
+"""Performance benchmark for the fused mHC H_post BDA backward operator.
 
-import warnings
+The local baseline is Megatron-LM's ``_triton_h_post_bda_bwd`` when installed.
+Otherwise ``torch_op`` is ``None`` and the NVIDIA ``--base-data`` record is the
+only comparison. Ascend always uses the NVIDIA record without probing Megatron.
+No PyTorch composition is timed as a benchmark baseline.
+
+The operator returns the gradients directly, so ``is_backward`` stays ``False``.
+"""
+
+import importlib
 
 import pytest
 import torch
@@ -23,91 +31,52 @@ import flag_train
 from .. import base
 
 _DTYPES = [torch.bfloat16, torch.float16, torch.float32]
+# Core: launch-bound shapes plus the H20 bandwidth-saturated training shapes
+# (>= ~3 TB/s DRAM on H20, where both implementations are bandwidth-bound).
 _CORE_SHAPES = [
     (2, 4, 4, 1024, 0),
     (2, 4, 4, 1024, 1),
-    (64, 8, 4, 4096, 0),
-    (64, 8, 4, 4096, 1),
-    (128, 1, 8, 7168, 0),
-    (128, 1, 8, 7168, 1),
-]
-_COMPREHENSIVE_SHAPES = [
-    (1, 1, 1, 1, 0),
-    (1, 1, 1, 1, 1),
-    (1, 2, 2, 65, 0),
-    (1, 2, 2, 65, 1),
-    (2, 3, 4, 130, 0),
-    (2, 3, 4, 130, 1),
     (512, 4, 4, 4096, 0),
     (512, 4, 4, 4096, 1),
+    (2048, 4, 4, 7168, 0),
+    (2048, 4, 4, 7168, 1),
+    (4096, 4, 4, 7168, 0),
+    (4096, 4, 4, 7168, 1),
     (8192, 4, 4, 7168, 0),
     (8192, 4, 4, 7168, 1),
 ]
+# Comprehensive: small shapes that stay launch/overhead-bound.
+_COMPREHENSIVE_SHAPES = [
+    (2, 3, 4, 130, 0),
+    (2, 3, 4, 130, 1),
+    (1, 1, 8, 257, 0),
+    (1, 1, 8, 257, 1),
+    (2, 5, 8, 257, 0),
+    (2, 5, 8, 257, 1),
+    (128, 1, 8, 7168, 0),
+    (128, 1, 8, 7168, 1),
+    (256, 4, 4, 2048, 0),
+    (256, 4, 4, 2048, 1),
+    (2048, 1, 4, 4096, 0),
+    (2048, 1, 4, 4096, 1),
+    (1024, 4, 4, 4096, 0),
+    (1024, 4, 4, 4096, 1),
+    (1024, 4, 4, 7168, 0),
+    (1024, 4, 4, 7168, 1),
+    (64, 8, 4, 4096, 0),
+    (64, 8, 4, 4096, 1),
+    (8192, 8, 4, 8192, 0),
+    (8192, 8, 4, 8192, 1),
+]
 
 
-def _eager_backward(grad_output, h_res, original_residual, h_post, x, bias=None):
-    s, b, n, channels = original_residual.shape
-    sb = s * b
-    go = grad_output.reshape(sb, n, channels)
-    hr = h_res.reshape(sb, n, n)
-    orig = original_residual.reshape(sb, n, channels)
-    hp = h_post.reshape(sb, n)
-    x_flat = x.reshape(sb, channels)
-
-    g_hr = torch.bmm(orig, go.transpose(1, 2)).view(s, b, n, n)
-    g_res = torch.bmm(hr, go).view(s, b, n, channels)
-    g_x = torch.sum(go * hp.unsqueeze(-1), dim=1).view(s, b, channels)
-    xb = x_flat if bias is None else x_flat + bias.view(1, channels)
-    g_hp = torch.sum(go * xb.unsqueeze(1), dim=2).view(s, b, n)
-    g_bias = (
-        g_x.reshape(sb, channels).sum(dim=0).to(dtype=bias.dtype)
-        if bias is not None
-        else None
-    )
-    return (
-        g_hr.to(dtype=h_res.dtype),
-        g_res.to(dtype=original_residual.dtype),
-        g_hp.to(dtype=h_post.dtype),
-        g_x.to(dtype=x.dtype),
-        g_bias,
-    )
-
-
-_torch_backward = torch.compile(_eager_backward)
-
-
-def _select_baseline():
+def torch_op():
     try:
         from megatron.core.fusions.fused_mhc_kernels import _triton_h_post_bda_bwd
 
-        inputs = next(
-            backward_input_fn((1, 1, 2, 8, 1), torch.bfloat16, flag_train.device)
-        )
-        with base.torch_device_fn.device(inputs[0].device):
-            _triton_h_post_bda_bwd(*inputs)
-            base.torch_device_fn.synchronize()
-    except Exception as exc:
-        warnings.warn(
-            "Megatron Triton fused_h_post_bda_backward baseline is unavailable "
-            f"({exc!r}); falling back to the Megatron-native torch.compile baseline.",
-            stacklevel=2,
-        )
-        try:
-            inputs = next(
-                backward_input_fn((1, 1, 2, 8, 1), torch.bfloat16, flag_train.device)
-            )
-            with base.torch_device_fn.device(inputs[0].device):
-                _torch_backward(*inputs)
-                base.torch_device_fn.synchronize()
-        except Exception as compile_exc:
-            warnings.warn(
-                "torch.compile baseline is unavailable "
-                f"({compile_exc!r}); falling back to eager execution.",
-                stacklevel=2,
-            )
-            return _eager_backward, "Megatron-native torch eager (fallback)"
-        return _torch_backward, "Megatron-native torch.compile (fallback)"
-    return _triton_h_post_bda_bwd, "megatron _triton_h_post_bda_bwd"
+        return _triton_h_post_bda_bwd
+    except Exception:
+        return None
 
 
 def _make_inputs(shape, dtype, device):
@@ -125,7 +94,75 @@ def backward_input_fn(shape, dtype, device):
     yield _make_inputs(shape, dtype, device)
 
 
-_baseline_backward, _BASELINE = _select_baseline()
+if flag_train.vendor_name == "ascend":
+    baseline_op = None
+else:
+    baseline_op = torch_op()
+_BASELINE = (
+    "megatron _triton_h_post_bda_bwd"
+    if baseline_op is not None
+    else "NVIDIA base-data only (no local baseline)"
+)
+
+
+# Both the operator and the Megatron reference autotune BLOCK_C/BLOCK_S/num_warps
+# for every (C, N, dtype) key; the full 48-config grid spends most of a cold run
+# compiling the same kernel dozens of times. The benchmark only needs a launch
+# configuration, so both sides are bounded to the same representative subset the
+# correctness tests use (tests/megatron/test_fused_h_post_bda_backward.py). It
+# spans every BLOCK_C/BLOCK_S size and keeps BLOCK_C=256/512, num_warps=2
+# configs that the NVIDIA REUSE_INPUT prune accepts.
+_AUTOTUNE_CONFIG_SUBSET = {
+    (64, 1, 4),
+    (128, 2, 8),
+    (256, 1, 2),
+    (256, 4, 4),
+    (256, 8, 8),
+    (512, 1, 2),
+}
+
+
+def _autotune_tuners():
+    tuners = []
+    module = importlib.import_module(
+        flag_train.megatron.fused_h_post_bda_backward.__module__
+    )
+    tuners += [
+        module._triton_hpb_bwd_g_x_orig_kernel.fn,
+        module._triton_hpb_bwd_g_hp_hr_kernel.fn,
+    ]
+    try:
+        reference = importlib.import_module("megatron.core.fusions.fused_mhc_kernels")
+        tuners += [
+            reference._triton_hpb_bwd_g_x_orig_kernel,
+            reference._triton_hpb_bwd_g_hp_hr_kernel,
+        ]
+    except Exception:
+        pass
+    return tuners
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _bounded_autotune_space():
+    tuners = _autotune_tuners()
+    original = [tuner.configs for tuner in tuners]
+    for tuner in tuners:
+        tuner.configs = [
+            config
+            for config in tuner.configs
+            if (
+                config.kwargs["BLOCK_C"],
+                config.kwargs["BLOCK_S"],
+                config.num_warps,
+            )
+            in _AUTOTUNE_CONFIG_SUBSET
+        ]
+        assert tuner.configs, "autotune subset matched no configs"
+    try:
+        yield
+    finally:
+        for tuner, configs in zip(tuners, original):
+            tuner.configs = configs
 
 
 class FusedHPostBDABackwardBenchmark(base.GenericBenchmark):
@@ -144,17 +181,14 @@ class FusedHPostBDABackwardBenchmark(base.GenericBenchmark):
         return list(_COMPREHENSIVE_SHAPES)
 
 
-def torch_backward(grad_output, h_res, original_residual, h_post, x, bias=None):
-    return _baseline_backward(grad_output, h_res, original_residual, h_post, x, bias)
-
-
+@pytest.mark.skip_native(vendors="ascend", reason="use NVIDIA base-data (vs Base)")
 @pytest.mark.fused_h_post_bda_backward
 def test_fused_h_post_bda_backward_perf():
     print(f"\nBaseline: {_BASELINE}")
     bench = FusedHPostBDABackwardBenchmark(
         input_fn=backward_input_fn,
         op_name="fused_h_post_bda_backward",
-        torch_op=torch_backward,
+        torch_op=baseline_op,
         dtypes=_DTYPES,
         is_backward=False,
     )

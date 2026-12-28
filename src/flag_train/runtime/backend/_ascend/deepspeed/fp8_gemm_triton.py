@@ -18,6 +18,8 @@ from flag_train.deepspeed.fp8_gemm_triton import _launch, _validate
 from flag_train.runtime import torch_device_fn
 from flag_train.utils import libentry
 
+__all__ = ["fp8_gemm_triton"]
+
 logger = logging.getLogger(__name__)
 
 

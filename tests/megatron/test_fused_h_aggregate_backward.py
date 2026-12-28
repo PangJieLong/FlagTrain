@@ -27,6 +27,7 @@ the eager body underneath is what is differentiated here.
 """
 
 import importlib.metadata
+import math
 import warnings
 
 import pytest
@@ -164,25 +165,42 @@ _TOL_GRAD_H = {
     torch.bfloat16: 1e-1,
 }
 
+# A reduction over a handful of outputs can cancel below the rounding noise of
+# its terms: one output may come out near zero while the terms are O(1), which
+# makes the result's own RMS a useless error scale. ``sqrt(C) * RMS(terms)``
+# bounds the reference's term-by-term rounding and, by Cauchy-Schwarz, is never
+# below the result's RMS. Only computed where the term tensor is small; with
+# many outputs the result RMS is already the terms' scale.
+_TERM_SCALE_ELEMENTS = 1 << 22
 
-def _assert_close(res, ref, dtype, tol):
-    """Compare at ``tol`` of the reference's RMS, elementwise.
 
-    A per-element ``rtol`` is the wrong shape of tolerance for a reduction:
-    scaling by the reference's RMS holds every element to the same budget, which
-    is the elementwise form of the relative Frobenius error.
+def _reduction_scale(grad_output, x):
+    """``sqrt(C) * RMS`` of ``grad_output * x`` over the reduced axis."""
+    if x.numel() == 0 or x.numel() > _TERM_SCALE_ELEMENTS:
+        return 0.0
+    terms = grad_output.float().unsqueeze(2) * x.float()
+    return math.sqrt(x.shape[-1]) * terms.pow(2).mean().sqrt().item()
+
+
+def _assert_close(res, ref, dtype, tol, floor=0.0):
+    """Compare with the repo ``train_assert_close`` at ``tol`` of the reference's RMS.
+
+    The RMS-scaled ``atol`` holds every element to the same budget, which is the
+    elementwise form of the relative Frobenius error; the helper adds its
+    standard per-dtype ``rtol`` on top. ``floor`` keeps a reduction's scale from
+    collapsing when its outputs cancel.
     """
     assert res.dtype == dtype, (res.dtype, dtype)
     assert res.shape == ref.shape, (res.shape, ref.shape)
 
-    res = utils.to_reference(res).float()
-    ref = utils.to_reference(ref).float()
+    res = utils.to_reference(res)
+    ref = utils.to_reference(ref)
     if res.numel() == 0:
         return
     finite = torch.isfinite(ref)
-    scale = ref[finite].pow(2).mean().sqrt().item() if finite.any() else 0.0
-    torch.testing.assert_close(
-        res, ref, atol=tol * scale, rtol=tol, equal_nan=True, check_dtype=False
+    scale = ref[finite].float().pow(2).mean().sqrt().item() if finite.any() else 0.0
+    utils.train_assert_close(
+        res, ref, dtype, equal_nan=True, atol=tol * max(floor, scale)
     )
 
 
@@ -214,7 +232,14 @@ def _check(grad_output, x, h_pre, dtype, h_dtype=None):
     )
     grad_x_ref, grad_h_ref = _oracle_backward(grad_output, x, h_pre)
     _assert_close(grad_x, grad_x_ref, dtype, _TOL_GRAD_X[dtype])
-    _assert_close(grad_h, grad_h_ref, h_dtype or dtype, _TOL_GRAD_H[h_dtype or dtype])
+    h_out_dtype = h_dtype or dtype
+    _assert_close(
+        grad_h,
+        grad_h_ref,
+        h_out_dtype,
+        _TOL_GRAD_H[h_out_dtype],
+        floor=_reduction_scale(grad_output, x),
+    )
     return grad_x, grad_h
 
 
@@ -271,7 +296,9 @@ def test_fused_h_aggregate_backward_mixed_dtype(dtype, h_dtype):
         grad_output, x.to(promoted), h_pre.to(promoted)
     )
     assert grad_x.dtype == dtype and grad_h.dtype == h_dtype
-    assert torch.equal(grad_x, grad_x_p.to(dtype))
+    utils.train_assert_equal(
+        utils.to_reference(grad_x), utils.to_reference(grad_x_p.to(dtype))
+    )
     _assert_close(grad_h, grad_h_p, h_dtype, _TOL_GRAD_H[h_dtype])
 
 
@@ -292,8 +319,8 @@ def test_fused_h_aggregate_backward_non_contiguous(dtype):
     grad_x_c, grad_h_c = flag_train.megatron.fused_h_aggregate_backward(
         grad_output.contiguous(), x.contiguous(), h_pre.contiguous()
     )
-    assert torch.equal(grad_x, grad_x_c)
-    assert torch.equal(grad_h, grad_h_c)
+    utils.train_assert_equal(utils.to_reference(grad_x), utils.to_reference(grad_x_c))
+    utils.train_assert_equal(utils.to_reference(grad_h), utils.to_reference(grad_h_c))
 
 
 @pytest.mark.fused_h_aggregate_backward
@@ -326,7 +353,7 @@ def test_fused_h_aggregate_backward_contract(dtype):
     assert grad_h.shape == (129, 7, 4) and grad_h.dtype == dtype
     assert grad_x.is_contiguous() and grad_h.is_contiguous()
     for tensor, copy in zip((grad_output, x, h_pre), copies):
-        assert torch.equal(tensor, copy)
+        utils.train_assert_equal(utils.to_reference(tensor), utils.to_reference(copy))
 
 
 @pytest.mark.fused_h_aggregate_backward

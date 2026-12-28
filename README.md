@@ -29,6 +29,7 @@ FlagOS runtime image plus `megatron-core`:
 | `hygon-bw1000` | `harbor.baai.ac.cn/flagos-app/megatron_rl0.17.1-hygon-dtk26.04:2.2.0-0.2.3` |
 | `iluvatar-BI-V150` | `harbor.baai.ac.cn/flagos-app/megatron_rl0.17.1-iluvatar-corex4.5.0:2.2.0-0.2.3` |
 | `mthreads-MTT-S5000` | `harbor.baai.ac.cn/flagos-app/megatron_rl0.17.1-mthreads-musa5.2.0:2.2.0-0.2.3` |
+| `thead-ppu-zw810e` | `harbor.baai.ac.cn/flaggems/flaggems-test-thead-ppu-zw810e:20261015` |
 
 Image names and tags are owned by build-infra. The table reflects the
 `2.2.0-0.2.3` release; the current catalog is at
@@ -131,6 +132,8 @@ Each operator or compute component implementation should include a corresponding
 - Record the component versions, software environment, and hardware backend used in testing.
 
 ### Performance Testing
+
+See [`FlagTrain-performance.md`](./FlagTrain-performance.md) in the repository root for operator benchmark results.
 
 - Compare implementations under the same hardware, input, and precision conditions.
 - Describe the reference implementation, warm-up procedure, and timing method.
