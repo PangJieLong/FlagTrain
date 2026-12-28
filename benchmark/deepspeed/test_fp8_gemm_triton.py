@@ -96,6 +96,28 @@ class Fp8GemmBenchmark(base.GenericBenchmark):
     DEFAULT_SHAPE_DESC = "M, K, N"
 
     def set_shapes(self, shape_file=None):
+        if base.Config.base_data is not None:
+            entry = base.Config.base_data.get(OP_NAME, {})
+            shapes = []
+            for records in entry.get("shapes", {}).values():
+                record = records.get(str(torch.bfloat16))
+                if record is None:
+                    continue
+                config = record["config"]
+                dims = config["dims"]
+                group = config["inputs"]["group_size"]["scalar"]
+                if group != CORE_GROUP_SIZE:
+                    raise ValueError(f"baseline group_size {group} is unsupported")
+                shape = tuple(int(dims[name]) for name in ("M", "K", "N"))
+                if any(dim <= 0 for dim in shape):
+                    raise ValueError(f"invalid baseline shape: {shape}")
+                if shape not in shapes:
+                    shapes.append(shape)
+            if not shapes:
+                raise ValueError("baseline has no BF16 fp8_gemm_triton shapes")
+            self.shapes = shapes
+            print(f"FP8 GEMM: selected {len(shapes)} BF16 baseline shapes")
+            return
         self.shapes = [(m, CORE_K, CORE_N) for m in CORE_M]
 
     def set_more_shapes(self):
@@ -148,4 +170,17 @@ def test_fp8_gemm_triton_perf():
         dtypes=DTYPES,
     )
     bench.set_train(flag_train.deepspeed.fp8_gemm_triton)
-    bench.run()
+    results = bench.run()
+    if base.Config.base_data is None or not isinstance(results, list):
+        return
+    # Check coverage here. The repository's perf_summary.py evaluates PerfAvg.
+    for result in results:
+        for metric in result.result:
+            if metric.latency is None:
+                continue
+            ratio = metric.compared_speedup
+            if ratio is None or not math.isfinite(ratio):
+                pytest.fail(
+                    f"{metric.shape_detail}: invalid baseline comparison "
+                    f"{metric.base_miss_reason or ratio}"
+                )

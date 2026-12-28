@@ -245,6 +245,32 @@ def test_fp8_gemm_triton_candidate_vs_reference(core_case, record_property):
     assert_fp8_close(actual, reference)
 
 
+# Shapes from optest/data/op_flagtrain_perf_baseline.json (BF16, group_size=128).
+STANDARD_SHAPES = (
+    (16, 5120, 13824),
+    (255, 11008, 4096),
+    (64, 4096, 14336),
+    (1, 4096, 11008),
+    (33, 2048, 4096),
+    (129, 5120, 8192),
+    (255, 4096, 12288),
+    (255, 7168, 2048),
+    (128, 4096, 28672),
+    (255, 8192, 11008),
+    (64, 3584, 18944),
+)
+
+
+@pytest.mark.parametrize("m,k,n", STANDARD_SHAPES)
+def test_fp8_gemm_triton_standard_shapes(m, k, n):
+    x, weight, scale = make_test_inputs(
+        m, k, n, torch.bfloat16, CORE_GROUP_SIZE, flag_train.device
+    )
+    reference = torch_reference(x, weight, scale, CORE_GROUP_SIZE)
+    actual = flag_train.deepspeed.fp8_gemm_triton(x, weight, scale, CORE_GROUP_SIZE)
+    assert_fp8_close(actual, reference)
+
+
 # All shapes below are tested against the mathematical oracle, not broadened
 # into a claim that DeepSpeed's original wrapper supports these extensions.
 EDGE_CASES = (
